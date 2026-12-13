@@ -42,7 +42,24 @@ class LogTile extends StatelessWidget {
   }
 }
 
-/// Block or allow [domain] everywhere or only for [app]. True when a rule was saved.
+final _ipv4Pattern = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
+final _ipv6Pattern = RegExp(r'^[0-9a-fA-F:]+$');
+
+String? _extractIp(LogEntry? entry, String domain) {
+  String? candidate(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    for (final token in raw.trim().split(RegExp(r'\s+'))) {
+      final host = token.startsWith('[') ? token.substring(1).split(']').first : token.split(':').first;
+      if (_ipv4Pattern.hasMatch(host) && host != '0.0.0.0') return host;
+      if (token.contains(':') && _ipv6Pattern.hasMatch(token) && token != '::') return token;
+    }
+    return null;
+  }
+
+  return candidate(entry?.detail) ?? candidate(domain);
+}
+
+/// Block or allow [domain] (or its IP) everywhere or only for [app]. True when a rule was saved.
 Future<bool> showRuleActions(
   BuildContext context, {
   required String domain,
@@ -51,6 +68,8 @@ Future<bool> showRuleActions(
   LogEntry? entry,
   ShieldPlatform platform = const ShieldPlatform(),
 }) async {
+  final ip = _extractIp(entry, domain);
+  final isIpTarget = ip != null && ip == domain;
   final details = entry == null
       ? null
       : [
@@ -71,7 +90,11 @@ Future<bool> showRuleActions(
         UiSheetAction('Block only in ${appLabel ?? app}', value: 'block-app', icon: Icons.phonelink_lock_rounded),
         UiSheetAction('Allow only in ${appLabel ?? app}', value: 'allow-app', icon: Icons.phonelink_rounded),
       ],
-      const UiSheetAction('Copy domain', value: 'copy', icon: Icons.copy_rounded),
+      if (ip != null && !isIpTarget) ...[
+        UiSheetAction('Block IP $ip', value: 'block-ip', icon: Icons.lan_rounded, destructive: true),
+        UiSheetAction('Allow IP $ip', value: 'allow-ip', icon: Icons.lan_rounded),
+      ],
+      const UiSheetAction('Copy', value: 'copy', icon: Icons.copy_rounded),
     ],
   );
   if (action == null || !context.mounted) return false;
@@ -81,6 +104,18 @@ Future<bool> showRuleActions(
     return false;
   }
   final allow = action.startsWith('allow');
+  if (action.endsWith('-ip') && ip != null) {
+    try {
+      final saved = await platform.addIpRule(ip, allow: allow);
+      if (context.mounted) {
+        context.showToast('${allow ? 'Allowed' : 'Blocked'} IP $saved.', status: UiStatus.success);
+      }
+      return true;
+    } on PlatformException catch (e) {
+      if (context.mounted) context.showToast(e.message ?? 'Could not save the IP rule.', status: UiStatus.danger);
+      return false;
+    }
+  }
   final forApp = action.endsWith('-app') ? app : null;
   try {
     final d = await platform.addRule(domain, allow: allow, app: forApp);

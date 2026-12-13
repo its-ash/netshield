@@ -12,6 +12,8 @@ object DnsMessage {
     const val TYPE_A = 1
     const val TYPE_CNAME = 5
     const val TYPE_AAAA = 28
+    const val TYPE_SVCB = 64
+    const val TYPE_HTTPS = 65
 
     /** TTL of a blocked answer: short, so an unblock takes effect quickly. */
     const val BLOCKED_TTL = 10
@@ -23,6 +25,7 @@ object DnsMessage {
         val minTtl: Int,
         val cnames: List<String>,
         val ips: List<String>,
+        val ipBytes: List<ByteArray> = emptyList(),
     ) {
         /** The upstream itself blocked the name (answers 0.0.0.0 / ::). */
         val nullAnswer: Boolean get() = ips.isNotEmpty() && ips.all { it == "0.0.0.0" || it == "::" || it == "0:0:0:0:0:0:0:0" }
@@ -144,6 +147,7 @@ object DnsMessage {
         }
         val cnames = ArrayList<String>()
         val ips = ArrayList<String>()
+        val ipBytes = ArrayList<ByteArray>()
         var minTtl = Int.MAX_VALUE
         repeat(an + ns) { n ->
             val (_, next) = readName(b, i) ?: return null
@@ -158,12 +162,64 @@ object DnsMessage {
             if (n < an) {
                 when (type) {
                     TYPE_CNAME -> readName(b, data)?.let { cnames.add(it.first) }
-                    TYPE_A -> if (len == 4) ips.add(InetAddress.getByAddress(b.copyOfRange(data, data + 4)).hostAddress!!)
-                    TYPE_AAAA -> if (len == 16) ips.add(InetAddress.getByAddress(b.copyOfRange(data, data + 16)).hostAddress!!)
+                    TYPE_A -> if (len == 4) {
+                        val raw = b.copyOfRange(data, data + 4)
+                        ipBytes.add(raw)
+                        ips.add(InetAddress.getByAddress(raw).hostAddress!!)
+                    }
+                    TYPE_AAAA -> if (len == 16) {
+                        val raw = b.copyOfRange(data, data + 16)
+                        ipBytes.add(raw)
+                        ips.add(InetAddress.getByAddress(raw).hostAddress!!)
+                    }
+                    TYPE_SVCB, TYPE_HTTPS -> parseSvcb(b, data, data + len, cnames, ips, ipBytes)
                 }
             }
             i = data + len
         }
-        return Answer(rcode, if (minTtl == Int.MAX_VALUE) 0 else minTtl, cnames, ips)
+        return Answer(rcode, if (minTtl == Int.MAX_VALUE) 0 else minTtl, cnames, ips, ipBytes)
+    }
+
+    /** Parses RFC 9460 SVCB/HTTPS RDATA: TargetName plus ipv4hint / ipv6hint addresses. */
+    private fun parseSvcb(
+        b: ByteArray,
+        start: Int,
+        end: Int,
+        cnames: MutableList<String>,
+        ips: MutableList<String>,
+        ipBytes: MutableList<ByteArray>,
+    ) {
+        if (start + 3 > end) return
+        val (target, paramsStart) = readName(b, start + 2) ?: return
+        if (paramsStart > end) return
+        if (target.isNotEmpty()) cnames.add(target)
+        var p = paramsStart
+        while (p + 4 <= end) {
+            val key = u16(b, p)
+            val plen = u16(b, p + 2)
+            p += 4
+            if (p + plen > end) return
+            when (key) {
+                4 -> if (plen > 0 && plen % 4 == 0) {
+                    var k = p
+                    while (k + 4 <= p + plen) {
+                        val raw = b.copyOfRange(k, k + 4)
+                        ipBytes.add(raw)
+                        ips.add(InetAddress.getByAddress(raw).hostAddress!!)
+                        k += 4
+                    }
+                }
+                6 -> if (plen > 0 && plen % 16 == 0) {
+                    var k = p
+                    while (k + 16 <= p + plen) {
+                        val raw = b.copyOfRange(k, k + 16)
+                        ipBytes.add(raw)
+                        ips.add(InetAddress.getByAddress(raw).hostAddress!!)
+                        k += 16
+                    }
+                }
+            }
+            p += plen
+        }
     }
 }

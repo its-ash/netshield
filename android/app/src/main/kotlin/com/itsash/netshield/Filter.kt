@@ -13,8 +13,15 @@ object Verdict {
     const val ALLOWED_RULE = 6
     const val ERROR = 7
     const val ALLOWED_TRUSTED = 8
+    const val BLOCKED_AD_ENGINE = 9
+    const val BLOCKED_IP = 10
+    const val ALLOWED_SAFE = 11
 
-    fun blocked(v: Int) = v in BLOCKED_LIST..BLOCKED_UPSTREAM
+    fun blocked(v: Int) =
+        v in BLOCKED_LIST..BLOCKED_UPSTREAM || v == BLOCKED_AD_ENGINE || v == BLOCKED_IP
+
+    fun explicitAllow(v: Int) =
+        v == ALLOWED_RULE || v == ALLOWED_TRUSTED || v == ALLOWED_SAFE
 }
 
 /**
@@ -28,6 +35,10 @@ class UserRules(
     val appBlock: Map<String, Set<String>> = emptyMap(),
     /** Packages whose requests are never blocked by lists or global rules. */
     val trusted: Set<String> = emptySet(),
+    val ipRules: IpRules = IpRules.EMPTY,
+    val smartAdDetection: Boolean = true,
+    val ipBlocking: Boolean = true,
+    val safeDomainsEnabled: Boolean = true,
 ) {
     companion object {
         /** Lowercase, no scheme, path, port, "*." or trailing dot. Null when it is not a domain. */
@@ -71,10 +82,9 @@ object TrustedApps {
 }
 
 /**
- * Decides one name. Order: the app's allow, the app's block, a trusted app,
- * your allow, your block, built-in WhatsApp domains, list exceptions, lists.
- * So a rule you made always wins over the lists, and an app rule wins over a
- * global one.
+ * Decides one name. Order: app allow, app block, trusted app, global allow,
+ * global block, built-in safe services, list exceptions, built-in ad-SDK
+ * signatures, compiled lists, precision ad-only heuristics.
  */
 class DnsFilter(
     @Volatile var lists: Blocklist = Blocklist.EMPTY,
@@ -90,8 +100,21 @@ class DnsFilter(
         }
         if (UserRules.suffixIn(r.allow, d)) return Verdict.ALLOWED_RULE
         if (UserRules.suffixIn(r.block, d)) return Verdict.BLOCKED_RULE
-        if (UserRules.suffixIn(TrustedApps.DOMAINS, d)) return Verdict.ALLOWED_TRUSTED
-        return if (lists.match(d) == Blocklist.BLOCK) Verdict.BLOCKED_LIST else Verdict.ALLOWED
+        if (r.safeDomainsEnabled && SafeDomains.matches(d)) return Verdict.ALLOWED_SAFE
+        val listMatch = lists.match(d)
+        if (listMatch == Blocklist.ALLOW) return Verdict.ALLOWED
+        if (r.smartAdDetection && AdEngine.isKnownAdDomain(d)) return Verdict.BLOCKED_AD_ENGINE
+        if (listMatch == Blocklist.BLOCK) return Verdict.BLOCKED_LIST
+        if (r.smartAdDetection && AdEngine.isHeuristicAdDomain(d)) return Verdict.BLOCKED_AD_ENGINE
+        return Verdict.ALLOWED
+    }
+
+    /** Evaluates an IP address against the active IP/CIDR rules. */
+    fun decideIp(ipBytes: ByteArray, pkg: String?): Int {
+        val r = rules
+        if (!r.ipBlocking) return Verdict.ALLOWED
+        val trusted = pkg != null && pkg in r.trusted
+        return r.ipRules.decide(ipBytes, pkg, trusted)
     }
 }
 
@@ -189,4 +212,22 @@ class DnsCache(private val max: Int = 4096) {
 
     @Synchronized
     fun clear() = map.clear()
+}
+
+/** Deduplicates repeated direct-IP block events from TCP SYN retry storms. */
+class FlowThrottle(private val windowMs: Long = 10_000L, private val max: Int = 512) {
+    private val seen = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > max
+    }
+
+    @Synchronized
+    fun allow(key: String, now: Long): Boolean {
+        val prev = seen[key]
+        if (prev != null && now - prev < windowMs) return false
+        seen[key] = now
+        return true
+    }
+
+    @Synchronized
+    fun clear() = seen.clear()
 }

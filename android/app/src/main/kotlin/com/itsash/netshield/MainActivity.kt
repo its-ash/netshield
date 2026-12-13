@@ -20,7 +20,7 @@ class MainActivity : FlutterActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var pendingStart: MethodChannel.Result? = null
 
-    private val prefs by lazy { ShieldPrefs(this) }
+    private val prefs by lazy { ShieldPrefs(this).also { it.migrateIfNeeded(this) } }
     private val apps by lazy { AppNames(this) }
     private val lists by lazy { ListManager.get(this) }
 
@@ -84,6 +84,18 @@ class MainActivity : FlutterActivity() {
                         prefs.interceptDns = value as Boolean
                         ShieldVpnService.instance?.restart()
                     }
+                    "smartAdDetection" -> {
+                        prefs.smartAdDetection = value as Boolean
+                        applyRules()
+                    }
+                    "ipBlocking" -> {
+                        prefs.ipBlocking = value as Boolean
+                        applyRules()
+                    }
+                    "autoExcludeSafeApps" -> {
+                        prefs.autoExcludeSafeApps = value as Boolean
+                        ShieldVpnService.instance?.restart()
+                    }
                 }
                 result.success(null)
             }
@@ -132,81 +144,132 @@ class MainActivity : FlutterActivity() {
                 ShieldVpnService.log.clear()
                 result.success(null)
             }
-            "appStats" -> {
-                val bypass = prefs.bypass
+            "appStats" -> async(result) {
+                val bypass = apps.effectiveExcludedApps(prefs)
                 val trusted = prefs.trusted
-                result.success(
-                    ShieldVpnService.log.appCounts().map { (key, c) ->
-                        mapOf(
-                            "app" to key,
-                            "label" to label(key),
-                            "queries" to c[0],
-                            "blocked" to c[1],
-                            "bypass" to (key in bypass),
-                            "trusted" to (key in trusted),
-                        )
-                    },
-                )
+                ShieldVpnService.log.appCounts().map { (key, c) ->
+                    mapOf(
+                        "app" to key,
+                        "label" to label(key),
+                        "queries" to c[0],
+                        "blocked" to c[1],
+                        "bypass" to (key in bypass),
+                        "trusted" to (key in trusted),
+                    )
+                }
             }
             "rules" -> {
                 val r = prefs.rules()
-                val appKeys = r.appAllow.keys + r.appBlock.keys
+                val (appIpAllow, appIpBlock) = prefs.rawAppIpRules()
+                val appKeys = r.appAllow.keys + r.appBlock.keys + appIpAllow.keys + appIpBlock.keys
                 result.success(
                     mapOf(
                         "allow" to r.allow.sorted(),
                         "block" to r.block.sorted(),
+                        "ipAllow" to prefs.rawIpAllow().sorted(),
+                        "ipBlock" to prefs.rawIpBlock().sorted(),
+                        "safeDomainsCount" to SafeDomains.ALL.size,
                         "apps" to appKeys.associateWith { k ->
                             mapOf(
                                 "label" to label(k),
                                 "allow" to (r.appAllow[k] ?: emptySet()).sorted(),
                                 "block" to (r.appBlock[k] ?: emptySet()).sorted(),
+                                "ipAllow" to (appIpAllow[k] ?: emptySet()).sorted(),
+                                "ipBlock" to (appIpBlock[k] ?: emptySet()).sorted(),
                             )
                         },
                     ),
                 )
             }
             "addRule" -> {
-                val d = UserRules.normalize(call.argument<String>("domain") ?: "")
-                if (d == null) {
-                    result.error("domain", "Enter a domain such as ads.example.com.", null)
+                val raw = call.argument<String>("domain") ?: ""
+                val allow = call.argument<Boolean>("allow")!!
+                val app = call.argument<String>("app")
+                val cidr = Cidr.parse(raw)
+                if (cidr != null) {
+                    prefs.addIpRule(cidr.canonical, allow, app)
+                    applyRules()
+                    result.success(cidr.canonical)
                     return
                 }
-                prefs.addRule(d, call.argument<Boolean>("allow")!!, call.argument<String>("app"))
+                val d = UserRules.normalize(raw)
+                if (d == null) {
+                    result.error("domain", "Enter a domain (ads.example.com) or IP/CIDR (203.0.113.5).", null)
+                    return
+                }
+                prefs.addRule(d, allow, app)
                 applyRules()
                 result.success(d)
             }
             "removeRule" -> {
-                prefs.removeRule(call.argument<String>("domain")!!, call.argument<Boolean>("allow")!!, call.argument<String>("app"))
+                val value = call.argument<String>("domain")!!
+                val allow = call.argument<Boolean>("allow")!!
+                val app = call.argument<String>("app")
+                if (Cidr.parse(value) != null) {
+                    prefs.removeIpRule(value, allow, app)
+                } else {
+                    prefs.removeRule(value, allow, app)
+                }
+                applyRules()
+                result.success(null)
+            }
+            "addIpRule" -> {
+                val cidr = Cidr.parse(call.argument<String>("ip") ?: "")
+                if (cidr == null) {
+                    result.error("ip", "Enter an IPv4/IPv6 address or CIDR such as 203.0.113.5 or 198.51.100.0/24.", null)
+                    return
+                }
+                prefs.addIpRule(cidr.canonical, call.argument<Boolean>("allow")!!, call.argument<String>("app"))
+                applyRules()
+                result.success(cidr.canonical)
+            }
+            "removeIpRule" -> {
+                prefs.removeIpRule(call.argument<String>("ip")!!, call.argument<Boolean>("allow")!!, call.argument<String>("app"))
                 applyRules()
                 result.success(null)
             }
             "check" -> async(result) {
-                val d = UserRules.normalize(call.argument<String>("domain") ?: "") ?: return@async -1
+                val raw = call.argument<String>("domain") ?: ""
+                val app = call.argument<String>("app")
                 if (!ShieldVpnService.running && lists.ready) ShieldVpnService.filter.lists = lists.load()
                 ShieldVpnService.filter.rules = prefs.rules()
-                ShieldVpnService.filter.decide(d, call.argument<String>("app"))
+                val cidr = Cidr.parse(raw)
+                if (cidr != null) {
+                    return@async ShieldVpnService.filter.decideIp(cidr.base, app)
+                }
+                val d = UserRules.normalize(raw) ?: return@async -1
+                ShieldVpnService.filter.decide(d, app)
             }
             "installedApps" -> async(result) {
-                val bypass = prefs.bypass
                 val trusted = prefs.trusted
-                @Suppress("DEPRECATION")
-                packageManager.getInstalledPackages(PackageManager.GET_PERMISSIONS)
-                    .filter { it.packageName != packageName && it.requestedPermissions?.contains(Manifest.permission.INTERNET) == true }
-                    .map { p ->
+                apps.installedInternetApps()
+                    .map { a ->
+                        val excluded = prefs.isAppExcluded(a.pkg, a.category.autoExclude)
                         mapOf(
-                            "app" to p.packageName,
-                            "label" to apps.label(p.packageName),
-                            "system" to apps.isSystem(p.packageName),
-                            "bypass" to (p.packageName in bypass),
-                            "trusted" to (p.packageName in trusted),
+                            "app" to a.pkg,
+                            "label" to a.label,
+                            "system" to a.system,
+                            "bypass" to excluded,
+                            "autoExcluded" to (prefs.autoExcludeSafeApps && a.category.autoExclude && a.pkg !in prefs.bypassRemoved),
+                            "category" to a.category.key,
+                            "categoryLabel" to a.category.label,
+                            "game" to a.isGame,
+                            "browser" to a.isBrowser,
+                            "trusted" to (a.pkg in trusted),
                         )
                     }
                     .sortedBy { (it["label"] as String).lowercase() }
             }
-            "setBypass" -> {
+            "setBypass" -> async(result) {
                 val pkg = call.argument<String>("app")!!
                 val on = call.argument<Boolean>("on")!!
-                prefs.bypass = if (on) prefs.bypass + pkg else prefs.bypass - pkg
+                val autoSafe = apps.classifyPackage(pkg).autoExclude
+                prefs.setAppExcluded(pkg, on, autoSafe)
+                ShieldVpnService.instance?.restart()
+                null
+            }
+            "resetBypassDefaults" -> {
+                prefs.resetBypassDefaults()
                 ShieldVpnService.instance?.restart()
                 result.success(null)
             }
@@ -262,6 +325,11 @@ class MainActivity : FlutterActivity() {
             "updating" to lists.progress,
             "upstream" to prefs.upstream,
             "interceptDns" to prefs.interceptDns,
+            "smartAdDetection" to prefs.smartAdDetection,
+            "ipBlocking" to prefs.ipBlocking,
+            "autoExcludeSafeApps" to prefs.autoExcludeSafeApps,
+            "safeDomainsCount" to SafeDomains.ALL.size,
+            "ipRulesCount" to (prefs.rawIpAllow().size + prefs.rawIpBlock().size),
             "privateDnsMode" to Settings.Global.getString(contentResolver, "private_dns_mode"),
             "privateDnsHost" to Settings.Global.getString(contentResolver, "private_dns_specifier"),
             "perApp" to (Build.VERSION.SDK_INT >= 29),

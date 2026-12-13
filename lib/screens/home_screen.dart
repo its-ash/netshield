@@ -4,6 +4,7 @@ import 'package:theme/theme.dart';
 import '../shield/shield_store.dart';
 import '../widgets/log_tile.dart';
 import 'apps_screen.dart';
+import 'bypass_screen.dart';
 import 'lists_screen.dart';
 import 'log_screen.dart';
 import 'rules_screen.dart';
@@ -142,6 +143,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 header: 'Filtering',
                 children: [
                   UiListTile(
+                    'Not blocking',
+                    subtitle: s.autoExcludeSafeApps
+                        ? 'Amazon, WhatsApp, banking & calls excluded · Chrome & games blocked'
+                        : 'Apps, domains and IPs that skip blocking',
+                    icon: Icons.verified_user_rounded,
+                    iconStatus: UiStatus.success,
+                    chevron: true,
+                    onTap: () => _open(BypassScreen(store: store)),
+                  ),
+                  UiListTile(
                     'Blocklists',
                     subtitle: s.listsReady ? '${UiFormat.compact(s.domains)} domains' : 'Not downloaded yet',
                     icon: Icons.shield_rounded,
@@ -150,7 +161,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   UiListTile(
                     'My rules',
-                    subtitle: 'Domains you always block or allow',
+                    subtitle: s.ipRulesCount > 0
+                        ? 'Domains and ${s.ipRulesCount} IP/CIDR rules'
+                        : 'Domains and IP addresses you always block or allow',
                     icon: Icons.rule_rounded,
                     chevron: true,
                     onTap: () => _open(RulesScreen(store: store)),
@@ -187,10 +200,10 @@ class _StatusCard extends StatelessWidget {
     if (store.busy && updating != null) {
       detail = updating;
     } else if (on) {
-      detail = 'Ads, trackers and malware are blocked in every app and browser.';
+      detail = 'Blocking ads in Chrome, games and filtered apps while keeping safe apps working.';
     } else {
       detail = s.listsReady
-          ? 'Turn on to block ads in every app and browser.'
+          ? 'Turn on to block ads in Chrome, games and apps.'
           : 'Turn on to download the blocklists and start blocking.';
     }
     return UiSurface(

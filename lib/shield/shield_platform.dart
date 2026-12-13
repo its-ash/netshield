@@ -10,29 +10,36 @@ enum Verdict {
   blockedUpstream('Blocked by the DNS server'),
   allowedRule('Allowed by your rule'),
   error('DNS server not reachable'),
-  allowedTrusted('Allowed: trusted app');
+  allowedTrusted('Allowed: trusted app'),
+  blockedAdEngine('Blocked by ad engine'),
+  blockedIp('Blocked by IP rule'),
+  allowedSafe('Allowed: safe service');
 
   const Verdict(this.label);
   final String label;
 
   static Verdict of(int i) => i >= 0 && i < values.length ? values[i] : allowed;
 
-  bool get blocked => index >= blockedList.index && index <= blockedUpstream.index;
+  bool get blocked =>
+      (index >= blockedList.index && index <= blockedUpstream.index) ||
+      this == blockedAdEngine ||
+      this == blockedIp;
 }
 
 /// The DNS server allowed queries go to.
 enum Upstream {
-  adguard('adguard', 'AdGuard DNS', 'Blocks ads too: a second layer behind your lists.'),
-  cloudflare('cloudflare', 'Cloudflare', 'Fastest in most places. No filtering.'),
+  cloudflare('cloudflare', 'Cloudflare', 'Fastest in most places. Unfiltered so your rules always win.'),
+  adguardUnfiltered('adguard_unfiltered', 'AdGuard Unfiltered', 'Privacy-focused without extra server-side blocks.'),
   quad9('quad9', 'Quad9', 'Blocks known malware domains. Swiss privacy law.'),
-  google('google', 'Google', 'Very reliable. No filtering.');
+  google('google', 'Google', 'Very reliable. No filtering.'),
+  adguard('adguard', 'AdGuard DNS (filtering)', 'Extra server-side blocking; safe and allowed rules bypass it.');
 
   const Upstream(this.key, this.label, this.description);
   final String key;
   final String label;
   final String description;
 
-  static Upstream of(String? key) => values.firstWhere((u) => u.key == key, orElse: () => adguard);
+  static Upstream of(String? key) => values.firstWhere((u) => u.key == key, orElse: () => cloudflare);
 }
 
 class ShieldStatus {
@@ -46,6 +53,11 @@ class ShieldStatus {
     required this.updating,
     required this.upstream,
     required this.interceptDns,
+    this.smartAdDetection = true,
+    this.ipBlocking = true,
+    this.autoExcludeSafeApps = true,
+    this.safeDomainsCount = 0,
+    this.ipRulesCount = 0,
     required this.privateDnsMode,
     required this.privateDnsHost,
     required this.perApp,
@@ -64,6 +76,11 @@ class ShieldStatus {
     updating: m['updating'] as String?,
     upstream: Upstream.of(m['upstream'] as String?),
     interceptDns: m['interceptDns'] as bool? ?? true,
+    smartAdDetection: m['smartAdDetection'] as bool? ?? true,
+    ipBlocking: m['ipBlocking'] as bool? ?? true,
+    autoExcludeSafeApps: m['autoExcludeSafeApps'] as bool? ?? true,
+    safeDomainsCount: (m['safeDomainsCount'] as num?)?.toInt() ?? 0,
+    ipRulesCount: (m['ipRulesCount'] as num?)?.toInt() ?? 0,
     privateDnsMode: m['privateDnsMode'] as String?,
     privateDnsHost: m['privateDnsHost'] as String?,
     perApp: m['perApp'] as bool? ?? false,
@@ -83,6 +100,11 @@ class ShieldStatus {
   final String? updating;
   final Upstream upstream;
   final bool interceptDns;
+  final bool smartAdDetection;
+  final bool ipBlocking;
+  final bool autoExcludeSafeApps;
+  final int safeDomainsCount;
+  final int ipRulesCount;
 
   /// Android's Private DNS setting: "off", "opportunistic" (automatic) or "hostname".
   final String? privateDnsMode;
@@ -221,15 +243,30 @@ class AppStat {
 }
 
 class AppRules {
-  const AppRules({required this.label, required this.allow, required this.block});
+  const AppRules({
+    required this.label,
+    required this.allow,
+    required this.block,
+    this.ipAllow = const [],
+    this.ipBlock = const [],
+  });
 
   final String label;
   final List<String> allow;
   final List<String> block;
+  final List<String> ipAllow;
+  final List<String> ipBlock;
 }
 
 class Rules {
-  const Rules({this.allow = const [], this.block = const [], this.apps = const {}});
+  const Rules({
+    this.allow = const [],
+    this.block = const [],
+    this.ipAllow = const [],
+    this.ipBlock = const [],
+    this.safeDomainsCount = 0,
+    this.apps = const {},
+  });
 
   factory Rules.fromMap(Map<Object?, Object?> m) {
     List<String> list(Object? v) => [for (final s in (v as List<Object?>? ?? const [])) s as String];
@@ -240,13 +277,25 @@ class Rules {
         label: a['label'] as String? ?? e.key as String,
         allow: list(a['allow']),
         block: list(a['block']),
+        ipAllow: list(a['ipAllow']),
+        ipBlock: list(a['ipBlock']),
       );
     }
-    return Rules(allow: list(m['allow']), block: list(m['block']), apps: apps);
+    return Rules(
+      allow: list(m['allow']),
+      block: list(m['block']),
+      ipAllow: list(m['ipAllow']),
+      ipBlock: list(m['ipBlock']),
+      safeDomainsCount: (m['safeDomainsCount'] as num?)?.toInt() ?? 0,
+      apps: apps,
+    );
   }
 
   final List<String> allow;
   final List<String> block;
+  final List<String> ipAllow;
+  final List<String> ipBlock;
+  final int safeDomainsCount;
   final Map<String, AppRules> apps;
 }
 
@@ -256,6 +305,11 @@ class InstalledApp {
     required this.label,
     required this.system,
     required this.bypass,
+    this.autoExcluded = false,
+    this.category = 'other',
+    this.categoryLabel = 'App',
+    this.game = false,
+    this.browser = false,
     this.trusted = false,
   });
 
@@ -264,6 +318,11 @@ class InstalledApp {
     label: m['label'] as String? ?? m['app'] as String,
     system: m['system'] as bool? ?? false,
     bypass: m['bypass'] as bool? ?? false,
+    autoExcluded: m['autoExcluded'] as bool? ?? false,
+    category: m['category'] as String? ?? 'other',
+    categoryLabel: m['categoryLabel'] as String? ?? 'App',
+    game: m['game'] as bool? ?? false,
+    browser: m['browser'] as bool? ?? false,
     trusted: m['trusted'] as bool? ?? false,
   );
 
@@ -271,6 +330,11 @@ class InstalledApp {
   final String label;
   final bool system;
   final bool bypass;
+  final bool autoExcluded;
+  final String category;
+  final String categoryLabel;
+  final bool game;
+  final bool browser;
   final bool trusted;
 }
 
@@ -335,7 +399,13 @@ class ShieldPlatform {
   Future<void> removeRule(String domain, {required bool allow, String? app}) =>
       _channel.invokeMethod('removeRule', {'domain': domain, 'allow': allow, 'app': app});
 
-  /// What NetShield would do with [domain]. Null when it is not a domain.
+  Future<String> addIpRule(String ip, {required bool allow, String? app}) async =>
+      await _channel.invokeMethod<String>('addIpRule', {'ip': ip, 'allow': allow, 'app': app}) ?? ip;
+
+  Future<void> removeIpRule(String ip, {required bool allow, String? app}) =>
+      _channel.invokeMethod('removeIpRule', {'ip': ip, 'allow': allow, 'app': app});
+
+  /// What NetShield would do with [domain] or IP. Null when invalid.
   Future<Verdict?> check(String domain, {String? app}) async {
     final v = await _channel.invokeMethod<int>('check', {'domain': domain, 'app': app}) ?? -1;
     return v < 0 ? null : Verdict.of(v);
@@ -347,6 +417,8 @@ class ShieldPlatform {
   ];
 
   Future<void> setBypass(String app, bool on) => _channel.invokeMethod('setBypass', {'app': app, 'on': on});
+
+  Future<void> resetBypassDefaults() => _channel.invokeMethod('resetBypassDefaults');
 
   /// A trusted app's requests are never blocked by lists or global rules.
   Future<void> setTrusted(String app, bool on) => _channel.invokeMethod('setTrusted', {'app': app, 'on': on});

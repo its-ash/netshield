@@ -12,15 +12,24 @@ import java.net.URL
  * Where allowed queries go. NetShield itself is excluded from its VPN, so these
  * connections use the phone's real network and cannot loop back into the tunnel.
  */
-enum class UpstreamProvider(val key: String, val label: String, val dohUrl: String, val plainIp: String) {
-    ADGUARD("adguard", "AdGuard DNS", "https://dns.adguard-dns.com/dns-query", "94.140.14.14"),
-    CLOUDFLARE("cloudflare", "Cloudflare", "https://cloudflare-dns.com/dns-query", "1.1.1.1"),
-    QUAD9("quad9", "Quad9", "https://dns.quad9.net/dns-query", "9.9.9.9"),
-    GOOGLE("google", "Google", "https://dns.google/dns-query", "8.8.8.8"),
+enum class UpstreamProvider(
+    val key: String,
+    val label: String,
+    val dohUrl: String,
+    val plainIp: String,
+    val filters: Boolean = false,
+) {
+    CLOUDFLARE("cloudflare", "Cloudflare", "https://cloudflare-dns.com/dns-query", "1.1.1.1", false),
+    ADGUARD_UNFILTERED("adguard_unfiltered", "AdGuard Unfiltered", "https://unfiltered.adguard-dns.com/dns-query", "94.140.14.140", false),
+    QUAD9("quad9", "Quad9", "https://dns.quad9.net/dns-query", "9.9.9.9", false),
+    GOOGLE("google", "Google", "https://dns.google/dns-query", "8.8.8.8", false),
+    ADGUARD("adguard", "AdGuard DNS (filtering)", "https://dns.adguard-dns.com/dns-query", "94.140.14.14", true),
     ;
 
+    fun unfiltered(): UpstreamProvider = if (filters) CLOUDFLARE else this
+
     companion object {
-        val DEFAULT = ADGUARD
+        val DEFAULT = CLOUDFLARE
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: DEFAULT
     }
 }

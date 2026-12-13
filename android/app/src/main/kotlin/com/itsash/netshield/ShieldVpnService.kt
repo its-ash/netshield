@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.VpnService
@@ -24,6 +26,7 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 /**
@@ -66,6 +69,19 @@ class ShieldVpnService : VpnService() {
             "2a07:a8c0::", "2a07:a8c1::", "2a07:e340::2",
         )
 
+        /** Pre-parsed raw bytes of our local VPN DNS servers and caught public resolvers. */
+        private val LOCAL_DNS_BYTES: Set<ByteBuffer> by lazy {
+            listOf(DNS_V4, DNS_V6)
+                .mapNotNull { runCatching { ByteBuffer.wrap(InetAddress.getByName(it).address) }.getOrNull() }
+                .toSet()
+        }
+
+        private val HARDCODED_DNS_BYTES: Set<ByteBuffer> by lazy {
+            (HARDCODED_V4 + HARDCODED_V6)
+                .mapNotNull { runCatching { ByteBuffer.wrap(InetAddress.getByName(it).address) }.getOrNull() }
+                .toSet()
+        }
+
         @Volatile
         var instance: ShieldVpnService? = null
             private set
@@ -106,11 +122,16 @@ class ShieldVpnService : VpnService() {
     private val queries = Executors.newFixedThreadPool(8)
     private val work = Executors.newSingleThreadExecutor()
     private val cache = DnsCache()
+    private val flowThrottle = FlowThrottle()
     private val main = Handler(Looper.getMainLooper())
     private val writeLock = Any()
 
     @Volatile
     private var upstream = Upstream(UpstreamProvider.DEFAULT)
+    @Volatile
+    private var unfilteredUpstream = Upstream(UpstreamProvider.DEFAULT.unfiltered())
+    @Volatile
+    private var routedIpCidrs: List<Cidr> = emptyList()
 
     private val tick = object : Runnable {
         override fun run() {
@@ -122,11 +143,30 @@ class ShieldVpnService : VpnService() {
         }
     }
 
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (tun == null || !prefs.autoExcludeSafeApps) return
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            if (pkg == packageName) return
+            if (apps.classifyPackage(pkg).autoExclude && pkg !in prefs.bypassRemoved) {
+                restart()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = ShieldPrefs(this)
+        prefs.migrateIfNeeded(this)
         apps = AppNames(this)
         lists = ListManager.get(this)
+        val filter = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(packageReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(packageReceiver, filter)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -157,6 +197,7 @@ class ShieldVpnService : VpnService() {
 
     override fun onDestroy() {
         stopped = true
+        runCatching { unregisterReceiver(packageReceiver) }
         closeTun()
         if (instance === this) instance = null
         TodayStats.save(prefs)
@@ -180,11 +221,18 @@ class ShieldVpnService : VpnService() {
         NetShieldWidget.updateAll(this)
     }
 
-    /** New rules or upstream: applies at once, no reconnect. */
+    /** New rules or upstream: applies at once; restarts tunnel if routed IPs changed. */
     fun reloadRules() {
-        filter.rules = prefs.rules()
-        upstream = Upstream(UpstreamProvider.of(prefs.upstream))
+        val r = prefs.rules()
+        filter.rules = r
+        val provider = UpstreamProvider.of(prefs.upstream)
+        upstream = Upstream(provider)
+        unfilteredUpstream = Upstream(provider.unfiltered())
         cache.clear()
+        val desired = if (prefs.ipBlocking) r.ipRules.routedBlockCidrs() else emptyList()
+        if (tun != null && desired != routedIpCidrs) {
+            restart()
+        }
     }
 
     /** New compiled lists. */
@@ -204,8 +252,15 @@ class ShieldVpnService : VpnService() {
     @Synchronized
     private fun startVpn() {
         if (stopped || tun != null) return
+        prefs.migrateIfNeeded(this)
         filter.lists = lists.load()
-        reloadRules()
+        val r = prefs.rules()
+        filter.rules = r
+        val provider = UpstreamProvider.of(prefs.upstream)
+        upstream = Upstream(provider)
+        unfilteredUpstream = Upstream(provider.unfiltered())
+        cache.clear()
+        flowThrottle.clear()
         val b = Builder()
             .setSession("NetShield")
             .setMtu(1500)
@@ -221,12 +276,15 @@ class ShieldVpnService : VpnService() {
             for (ip in HARDCODED_V4) runCatching { b.addRoute(ip, 32) }
             for (ip in HARDCODED_V6) runCatching { b.addRoute(ip, 128) }
         }
+        val ipCidrs = if (prefs.ipBlocking) r.ipRules.routedBlockCidrs() else emptyList()
+        routedIpCidrs = ipCidrs
+        for (c in ipCidrs) runCatching { b.addRoute(c.hostAddress, c.prefix) }
         // NetShield's own traffic (DoH upstream, list downloads) must not loop back in.
         try {
             b.addDisallowedApplication(packageName)
         } catch (_: PackageManager.NameNotFoundException) {
         }
-        for (p in prefs.bypass) {
+        for (p in apps.effectiveExcludedApps(prefs)) {
             try {
                 b.addDisallowedApplication(p)
             } catch (_: PackageManager.NameNotFoundException) {
@@ -330,18 +388,75 @@ class ShieldVpnService : VpnService() {
 
     private fun handle(pkt: ByteArray) {
         val ip = Packets.parse(pkt, pkt.size) ?: return
+        val dstKey = ByteBuffer.wrap(ip.dst)
+        val isDnsDest = dstKey in LOCAL_DNS_BYTES || (prefs.interceptDns && dstKey in HARDCODED_DNS_BYTES)
+        if (isDnsDest) {
+            when (ip.proto) {
+                Packets.UDP -> {
+                    if (ip.end - ip.off < 8) return
+                    if (Packets.u16(pkt, ip.off + 2) != 53) return // QUIC / DoQ to a caught resolver: dropped
+                    try {
+                        queries.execute { answer(pkt, ip) }
+                    } catch (_: Exception) {
+                    }
+                }
+                // DoH / DoT straight to a caught resolver, or DNS over TCP: reset so the app falls back to UDP DNS.
+                Packets.TCP -> Packets.tcpReset(pkt, ip)?.let { write(it) }
+            }
+            return
+        }
+        // Direct network calling request to a routed blocked IP/CIDR: fail fast and log per-app.
         when (ip.proto) {
-            Packets.UDP -> {
-                if (ip.end - ip.off < 8) return
-                if (Packets.u16(pkt, ip.off + 2) != 53) return // QUIC / DoQ to a caught resolver: dropped
+            Packets.TCP -> {
+                if (ip.end - ip.off < 20) return
+                val flags = pkt[ip.off + 13].toInt() and 0x3f
+                Packets.tcpReset(pkt, ip)?.let { write(it) }
+                if (flags and 0x05 != 0) return // ignore RST / FIN teardown packets
                 try {
-                    queries.execute { answer(pkt, ip) }
+                    queries.execute { recordBlockedIpPacket(pkt, ip, Packets.TCP) }
                 } catch (_: Exception) {
                 }
             }
-            // DoH / DoT straight to a caught resolver, or DNS over TCP: reset so the app falls back to UDP DNS.
-            Packets.TCP -> Packets.tcpReset(pkt, ip)?.let { write(it) }
+            Packets.UDP -> {
+                try {
+                    queries.execute { recordBlockedIpPacket(pkt, ip, Packets.UDP) }
+                } catch (_: Exception) {
+                }
+            }
         }
+    }
+
+    private fun recordBlockedIpPacket(pkt: ByteArray, ip: Packets.Ip, proto: Int) {
+        if (ip.end - ip.off < 8) return
+        val srcPort = Packets.u16(pkt, ip.off)
+        val dstPort = Packets.u16(pkt, ip.off + 2)
+        val dstIp = runCatching { InetAddress.getByAddress(ip.dst).hostAddress }.getOrNull() ?: return
+        val uid = ownerUid(proto, ip, srcPort, dstPort)
+        val pkg = apps.pkg(uid)
+        val now = System.currentTimeMillis()
+        val throttleKey = "${QueryLog.appKey(uid, pkg)}/$proto/$dstIp:$dstPort"
+        if (!flowThrottle.allow(throttleKey, now)) return
+        var targetName = dstIp
+        var detail = "${if (proto == Packets.TCP) "TCP" else "UDP"} $dstIp:$dstPort"
+        if (proto == Packets.TCP) {
+            val slice = PacketInspector.tcpPayloadSlice(pkt, ip)
+            if (slice != null) {
+                val sni = PacketInspector.extractTlsSni(pkt, slice.first, slice.second)
+                if (sni != null) {
+                    targetName = sni
+                    detail = "$dstIp:$dstPort (TLS)"
+                } else {
+                    val http = PacketInspector.extractHttpRequest(pkt, slice.first, slice.second)
+                    if (http?.host != null) {
+                        targetName = http.host
+                        detail = "$dstIp:$dstPort (${http.method} ${http.path.take(40)})"
+                    }
+                }
+            }
+        }
+        val typeCode = if (ip.v6) DnsMessage.TYPE_AAAA else DnsMessage.TYPE_A
+        log.add(now, targetName, typeCode, uid, pkg, Verdict.BLOCKED_IP, 0, detail)
+        TodayStats.count(prefs, true)
     }
 
     private fun answer(pkt: ByteArray, ip: Packets.Ip) {
@@ -350,7 +465,7 @@ class ShieldVpnService : VpnService() {
         val dstPort = Packets.u16(pkt, ip.off + 2)
         val dns = pkt.copyOfRange(ip.off + 8, ip.end)
         val q = DnsMessage.parseQuery(dns) ?: return
-        val uid = ownerUid(ip, srcPort, dstPort)
+        val uid = ownerUid(Packets.UDP, ip, srcPort, dstPort)
         val pkg = apps.pkg(uid)
         var verdict = filter.decide(q.name, pkg)
         var detail: String? = null
@@ -359,11 +474,13 @@ class ShieldVpnService : VpnService() {
             resp = DnsMessage.blockedResponse(dns, q)
         } else {
             val now = System.currentTimeMillis()
-            val cached = cache.get(q.name, q.type, now)
+            val explicitAllow = Verdict.explicitAllow(verdict)
+            val useUnfiltered = explicitAllow && upstream.provider.filters
+            val cached = if (useUnfiltered) null else cache.get(q.name, q.type, now)
             var r: ByteArray? = cached?.let { DnsMessage.withId(it, q.id) }
             if (r == null) {
                 r = try {
-                    upstream.resolve(dns)
+                    (if (useUnfiltered) unfilteredUpstream else upstream).resolve(dns)
                 } catch (e: IOException) {
                     verdict = Verdict.ERROR
                     detail = e.message
@@ -376,7 +493,7 @@ class ShieldVpnService : VpnService() {
                 resp = r
                 val a = DnsMessage.parseAnswer(r)
                 if (a != null) {
-                    // CNAME uncloaking: a tracker hidden behind a first-party name.
+                    // CNAME / HTTPS-target uncloaking (skipped for explicit allows & safe services).
                     val cloaked = if (verdict == Verdict.ALLOWED) {
                         a.cnames.firstOrNull { Verdict.blocked(filter.decide(it, pkg)) }
                     } else {
@@ -387,10 +504,23 @@ class ShieldVpnService : VpnService() {
                         detail = cloaked
                         resp = DnsMessage.blockedResponse(dns, q)
                     } else {
-                        if (a.nullAnswer && verdict == Verdict.ALLOWED) verdict = Verdict.BLOCKED_UPSTREAM
-                        detail = a.ips.firstOrNull() ?: a.cnames.lastOrNull()
+                        val blockedIp = if (verdict == Verdict.ALLOWED && a.ipBytes.isNotEmpty()) {
+                            checkAnswerIps(a, pkg)
+                        } else {
+                            null
+                        }
+                        if (blockedIp != null) {
+                            verdict = Verdict.BLOCKED_IP
+                            detail = blockedIp
+                            resp = DnsMessage.blockedResponse(dns, q)
+                        } else {
+                            if (a.nullAnswer && verdict == Verdict.ALLOWED) verdict = Verdict.BLOCKED_UPSTREAM
+                            detail = a.ips.firstOrNull() ?: a.cnames.lastOrNull()
+                        }
                     }
-                    if (cached == null && (a.rcode == 0 || a.rcode == 3)) cache.put(q.name, q.type, r, a.minTtl, now)
+                    if (cached == null && !useUnfiltered && !a.nullAnswer && (a.rcode == 0 || a.rcode == 3)) {
+                        cache.put(q.name, q.type, r, a.minTtl, now)
+                    }
                 }
             }
         }
@@ -399,13 +529,28 @@ class ShieldVpnService : VpnService() {
         TodayStats.count(prefs, Verdict.blocked(verdict))
     }
 
-    /** The app that sent this query (Android 10+; the VPN owner may ask). */
-    private fun ownerUid(ip: Packets.Ip, srcPort: Int, dstPort: Int): Int {
+    /** Returns the first blocked IP string from [a], or null when allowed. */
+    private fun checkAnswerIps(a: DnsMessage.Answer, pkg: String?): String? {
+        if (!filter.rules.ipBlocking) return null
+        var firstBlocked: String? = null
+        for (i in a.ipBytes.indices) {
+            val v = filter.decideIp(a.ipBytes[i], pkg)
+            if (v == Verdict.ALLOWED_RULE) return null
+            if (Verdict.blocked(v) && firstBlocked == null) {
+                firstBlocked = a.ips.getOrNull(i) ?: runCatching { InetAddress.getByAddress(a.ipBytes[i]).hostAddress }.getOrNull()
+            }
+        }
+        return firstBlocked
+    }
+
+    /** The app that sent this TCP/UDP packet (Android 10+; the VPN owner may ask). */
+    private fun ownerUid(proto: Int, ip: Packets.Ip, srcPort: Int, dstPort: Int): Int {
         if (Build.VERSION.SDK_INT < 29) return -1
         return try {
             val cm = getSystemService(ConnectivityManager::class.java)
+            val osProto = if (proto == Packets.TCP) OsConstants.IPPROTO_TCP else OsConstants.IPPROTO_UDP
             cm.getConnectionOwnerUid(
-                OsConstants.IPPROTO_UDP,
+                osProto,
                 InetSocketAddress(InetAddress.getByAddress(ip.src), srcPort),
                 InetSocketAddress(InetAddress.getByAddress(ip.dst), dstPort),
             )

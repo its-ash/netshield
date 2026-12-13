@@ -10,15 +10,21 @@ void main() {
     expect(Verdict.of(6), Verdict.allowedRule);
     expect(Verdict.of(7), Verdict.error);
     expect(Verdict.of(8), Verdict.allowedTrusted);
+    expect(Verdict.of(9), Verdict.blockedAdEngine);
+    expect(Verdict.of(10), Verdict.blockedIp);
+    expect(Verdict.of(11), Verdict.allowedSafe);
     expect(Verdict.of(99), Verdict.allowed);
-    expect([for (final v in Verdict.values) if (v.blocked) v.index], [1, 2, 3, 4, 5]);
+    expect([for (final v in Verdict.values) if (v.blocked) v.index], [1, 2, 3, 4, 5, 9, 10]);
   });
 
   test('status parses with safe defaults', () {
     final s = ShieldStatus.fromMap(const {});
     expect(s.running, isFalse);
-    expect(s.upstream, Upstream.adguard);
+    expect(s.upstream, Upstream.cloudflare);
     expect(s.interceptDns, isTrue);
+    expect(s.smartAdDetection, isTrue);
+    expect(s.ipBlocking, isTrue);
+    expect(s.autoExcludeSafeApps, isTrue);
     expect(s.listsUpdatedAt, isNull);
     expect(s.blockedShare, 0);
 
@@ -58,18 +64,31 @@ void main() {
     expect(entry('com.game', 1).verdict.blocked, isTrue);
   });
 
-  test('rules parse app sections', () {
+  test('rules parse app and ip sections', () {
     final r = Rules.fromMap(const {
       'allow': ['ok.com'],
       'block': ['ads.com', 'track.com'],
+      'ipAllow': ['198.51.100.5'],
+      'ipBlock': ['203.0.113.0/24'],
+      'safeDomainsCount': 42,
       'apps': {
-        'com.bank': {'label': 'Bank', 'allow': ['cdn.bank.com'], 'block': []},
+        'com.bank': {
+          'label': 'Bank',
+          'allow': ['cdn.bank.com'],
+          'block': [],
+          'ipAllow': ['198.51.100.9'],
+          'ipBlock': [],
+        },
       },
     });
     expect(r.allow, ['ok.com']);
     expect(r.block, hasLength(2));
+    expect(r.ipAllow, ['198.51.100.5']);
+    expect(r.ipBlock, ['203.0.113.0/24']);
+    expect(r.safeDomainsCount, 42);
     expect(r.apps['com.bank']!.label, 'Bank');
     expect(r.apps['com.bank']!.allow, ['cdn.bank.com']);
+    expect(r.apps['com.bank']!.ipAllow, ['198.51.100.9']);
     expect(Rules.fromMap(const {}).apps, isEmpty);
   });
 
@@ -77,6 +96,6 @@ void main() {
     for (final u in Upstream.values) {
       expect(Upstream.of(u.key), u);
     }
-    expect(Upstream.of('nope'), Upstream.adguard);
+    expect(Upstream.of('nope'), Upstream.cloudflare);
   });
 }

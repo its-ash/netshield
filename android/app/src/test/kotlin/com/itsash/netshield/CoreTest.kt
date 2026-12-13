@@ -316,10 +316,148 @@ class CoreTest {
         assertEquals(Verdict.ALLOWED_TRUSTED, f.decide("api.social.com", "com.whatsapp.w4b"))
         assertEquals(Verdict.BLOCKED_APP_RULE, f.decide("x.ads.net", "com.whatsapp"))
         assertEquals(Verdict.BLOCKED_LIST, f.decide("graph.facebook.com", "com.other"))
-        // WhatsApp's own domains pass even when the app is unknown.
-        assertEquals(Verdict.ALLOWED_TRUSTED, f.decide("dit.whatsapp.net", null))
-        assertEquals(Verdict.ALLOWED_TRUSTED, f.decide("g.whatsapp.net", "com.other"))
+        // WhatsApp's own domains pass as safe services even when the app is unknown.
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("dit.whatsapp.net", null))
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("g.whatsapp.net", "com.other"))
         assertFalse(Verdict.blocked(Verdict.ALLOWED_TRUSTED))
+        assertFalse(Verdict.blocked(Verdict.ALLOWED_SAFE))
+    }
+
+    @Test
+    fun safeDomainsProtectAmazonAndCallsWhileBlockingAds() {
+        val f = DnsFilter(
+            build("||amazon.in^\n||fls-eu.amazon.in^\n||edge-mqtt.facebook.com^\n||doubleclick.net^"),
+            UserRules(),
+        )
+        // Amazon storefront and WhatsApp/Meta call endpoints are protected even in Chrome.
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("www.amazon.in", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("fls-eu.amazon.in", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("m.media-amazon.com", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("edge-mqtt.facebook.com", null))
+        assertEquals(Verdict.ALLOWED_SAFE, f.decide("stun.l.google.com", null))
+
+        // Dedicated third-party ad networks (including games & Amazon AdSystem) are blocked.
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("pagead2.googlesyndication.com", "com.android.chrome"))
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("aax-us-east.amazon-adsystem.com", "com.android.chrome"))
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("auction.unityads.unity3d.com", "com.some.game"))
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("d.applovin.com", "com.some.game"))
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("an.facebook.com", "com.some.game"))
+
+        // Precision heuristics catch unknown ad subdomains without false positives.
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("adserver2.randomnews.com", "com.android.chrome"))
+        assertEquals(Verdict.BLOCKED_AD_ENGINE, f.decide("ads-sg.somegame.io", "com.some.game"))
+        assertEquals(Verdict.ALLOWED, f.decide("downloads.example.com", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED, f.decide("uploads.cdn.example.org", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED, f.decide("assets.adobe.com", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED, f.decide("leads.crm.co.in", "com.android.chrome"))
+        assertEquals(Verdict.ALLOWED, f.decide("shadow.game.com", "com.some.game"))
+    }
+
+    @Test
+    fun parsesHttpsSvcbTargetAndIpHints() {
+        val qb = query("shop.example.com", DnsMessage.TYPE_HTTPS)
+        val head = qb.copyOf()
+        head[2] = 0x81.toByte()
+        head[3] = 0x80.toByte()
+        head[7] = 1
+        // SVCB RDATA: priority=1, target="tracker.doubleclick.net.", key=4 len=4 ip=203.0.113.9
+        val target = name("tracker.doubleclick.net")
+        val hint4 = byteArrayOf(0, 4, 0, 4, 203.toByte(), 0, 113, 9)
+        val rdata = byteArrayOf(0, 1) + target + hint4
+        val answer = head + rr(byteArrayOf(0xc0.toByte(), 12), DnsMessage.TYPE_HTTPS, 120, rdata)
+        val a = DnsMessage.parseAnswer(answer)!!
+        assertEquals(listOf("tracker.doubleclick.net"), a.cnames)
+        assertEquals(listOf("203.0.113.9"), a.ips)
+        assertEquals(1, a.ipBytes.size)
+        assertEquals(120, a.minTtl)
+    }
+
+    @Test
+    fun ipFilterMatchesCidrsAndHonorsPrecedence() {
+        val c4 = Cidr.parse("198.51.100.77/24")!!
+        assertEquals("198.51.100.0/24", c4.canonical)
+        assertTrue(c4.contains(byteArrayOf(198.toByte(), 51, 100, 1)))
+        assertFalse(c4.contains(byteArrayOf(198.toByte(), 51, 101, 1)))
+
+        val host4 = Cidr.parse("https://203.0.113.5:443")!!
+        assertEquals("203.0.113.5", host4.canonical)
+
+        val c6 = Cidr.parse("2001:db8::1/32")!!
+        assertEquals("2001:db8::/32", c6.canonical)
+        assertTrue(c6.contains(Cidr.parse("2001:db8::99")!!.base))
+        assertNull(Cidr.parse("not-an-ip"))
+
+        val rules = IpRules(
+            allow = listOf(Cidr.parse("198.51.100.5")!!),
+            block = listOf(c4, host4),
+            appAllow = mapOf("com.app" to listOf(host4)),
+            appBlock = mapOf("com.game" to listOf(Cidr.parse("192.0.2.10")!!)),
+        )
+        assertEquals(Verdict.ALLOWED_RULE, rules.decide(Cidr.parse("198.51.100.5")!!.base, null, false))
+        assertEquals(Verdict.BLOCKED_IP, rules.decide(Cidr.parse("198.51.100.8")!!.base, null, false))
+        assertEquals(Verdict.ALLOWED_RULE, rules.decide(host4.base, "com.app", false))
+        assertEquals(Verdict.BLOCKED_IP, rules.decide(host4.base, "com.other", false))
+        assertEquals(Verdict.BLOCKED_APP_RULE, rules.decide(Cidr.parse("192.0.2.10")!!.base, "com.game", false))
+        // c4 overlaps allow 198.51.100.5 so only non-overlapping host4 is kernel-routed.
+        assertEquals(listOf(host4), rules.routedBlockCidrs())
+    }
+
+    @Test
+    fun packetInspectorExtractsTlsSniAndHttpHost() {
+        // Minimal valid TLS 1.2 ClientHello carrying SNI "ads.example.com".
+        val host = "ads.example.com".toByteArray(Charsets.US_ASCII)
+        val sniListLen = 3 + host.size
+        val extBody = byteArrayOf(
+            (sniListLen ushr 8).toByte(), sniListLen.toByte(),
+            0, (host.size ushr 8).toByte(), host.size.toByte(),
+        ) + host
+        val ext = byteArrayOf(0, 0, (extBody.size ushr 8).toByte(), extBody.size.toByte()) + extBody
+        val body = byteArrayOf(0x03, 0x03) + ByteArray(32) + byteArrayOf(0, 0, 2, 0x13, 0x01, 1, 0) +
+            byteArrayOf((ext.size ushr 8).toByte(), ext.size.toByte()) + ext
+        val hs = byteArrayOf(0x01, 0, (body.size ushr 8).toByte(), body.size.toByte()) + body
+        val rec = byteArrayOf(0x16, 0x03, 0x01, (hs.size ushr 8).toByte(), hs.size.toByte()) + hs
+        assertEquals("ads.example.com", PacketInspector.extractTlsSni(rec))
+        assertNull(PacketInspector.extractTlsSni(ByteArray(10)))
+
+        val http = "GET /pagead/js/adsbygoogle.js HTTP/1.1\r\nHost: pagead2.googlesyndication.com:80\r\n\r\n".toByteArray()
+        val req = PacketInspector.extractHttpRequest(http)!!
+        assertEquals("GET", req.method)
+        assertEquals("pagead2.googlesyndication.com", req.host)
+        assertTrue(PacketInspector.isAdUrlPath(req.path))
+        assertFalse(PacketInspector.isAdUrlPath("/dp/B09G9FPHY6"))
+    }
+
+    @Test
+    fun safeAppsAutoExcludesAmazonWhatsappAndFiltersChromeGames() {
+        assertEquals(AppCategory.MESSAGING_CALLS, SafeApps.classify("com.whatsapp"))
+        assertTrue(SafeApps.classify("com.whatsapp").autoExclude)
+        assertEquals(AppCategory.SHOPPING, SafeApps.classify("in.amazon.mShop.android.shopping"))
+        assertTrue(SafeApps.classify("in.amazon.mShop.android.shopping").autoExclude)
+        assertEquals(AppCategory.BANKING_PAYMENTS, SafeApps.classify("com.phonepe.app"))
+        assertTrue(SafeApps.classify("com.phonepe.app").autoExclude)
+
+        // Chrome, browsers and games are never auto-excluded.
+        assertEquals(AppCategory.BROWSER, SafeApps.classify("com.android.chrome"))
+        assertFalse(SafeApps.classify("com.android.chrome").autoExclude)
+        assertEquals(AppCategory.BROWSER, SafeApps.classify("com.custom.bank.browser", isBrowser = true))
+        assertFalse(SafeApps.classify("com.custom.bank.browser", isBrowser = true).autoExclude)
+        assertEquals(AppCategory.GAME, SafeApps.classify("com.studio.bankheist", isGame = true))
+        assertFalse(SafeApps.classify("com.studio.bankheist", isGame = true).autoExclude)
+        assertEquals(AppCategory.OTHER, SafeApps.classify("com.random.newsapp"))
+        assertFalse(SafeApps.classify("com.random.newsapp").autoExclude)
+
+        // Effective exclusion respects user overrides.
+        assertTrue(SafeApps.isExcluded("com.whatsapp", autoSafe = true, autoEnabled = true, emptySet(), emptySet()))
+        assertFalse(SafeApps.isExcluded("com.whatsapp", autoSafe = true, autoEnabled = true, emptySet(), setOf("com.whatsapp")))
+        assertTrue(SafeApps.isExcluded("com.random.app", autoSafe = false, autoEnabled = true, setOf("com.random.app"), emptySet()))
+    }
+
+    @Test
+    fun flowThrottleSuppressesBurstDuplicates() {
+        val t = FlowThrottle(windowMs = 5_000L)
+        assertTrue(t.allow("k1", 1_000L))
+        assertFalse(t.allow("k1", 4_000L))
+        assertTrue(t.allow("k1", 6_000L))
     }
 
     // ---- Log and cache ----

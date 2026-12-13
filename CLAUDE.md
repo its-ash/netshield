@@ -8,38 +8,47 @@ rest goes to a DNS-over-HTTPS upstream. Flutter is only the UI.
 ## How the tunnel works (`ShieldVpnService.kt`)
 
 - Interface 10.111.222.1/32 + fd00:6e73::1/128; DNS servers 10.111.222.2 and
-  fd00:6e73::2, routed into the tunnel as /32 and /128. Nothing else is routed, so
-  normal traffic never touches NetShield.
+  fd00:6e73::2, routed into the tunnel as /32 and /128. Global blocked IP/CIDR
+  rules (`IpRules.routedBlockCidrs`) are also routed into the tunnel when
+  `ipBlocking` is on, so direct TCP/UDP network calls fail fast (TCP RST / UDP
+  drop) with per-app UID attribution and TLS SNI / HTTP Host inspection. Normal
+  non-blocked traffic never touches NetShield.
 - "Catch apps' own DNS" (`interceptDns`, default on) also routes `HARDCODED_V4/V6`
   (public resolvers) into the tunnel: their UDP 53 is filtered like normal DNS,
   TCP to them (DoH, DoT, DNS over TCP) gets a TCP reset (`Packets.tcpReset`) so apps
   fall back to plain DNS, other UDP (QUIC/DoQ) is dropped.
 - NetShield excludes itself (`addDisallowedApplication(packageName)`), so its DoH
-  upstream and list downloads use the real network and never loop. Bypass apps are
-  excluded the same way; changing them or `interceptDns` restarts the tunnel.
+  upstream and list downloads use the real network and never loop. Excluded apps
+  ("Not blocking" list: auto-detected safe apps via `SafeApps` such as WhatsApp,
+  Amazon, banking/UPI, calls, shopping, delivery, authenticators + user overrides;
+  browsers such as Chrome and games are never auto-excluded) are excluded at the
+  VPN kernel level too; changing them, installing a safe app, or changing routed
+  IPs restarts the tunnel.
 - Non-blocking tun fd + `Os.poll` with a wake pipe: `closeTun()` always ends the
   reader thread (a blocking read on a closed tun fd can hang).
 - Per query (pool of 8): owner uid via `ConnectivityManager.getConnectionOwnerUid`
   (Android 10+, VPN owner only) → package (`AppNames`) → `DnsFilter.decide` →
-  blocked answer, or cache / upstream. CNAME uncloaking: if any CNAME in an allowed
-  answer is blocked, the answer becomes a blocked one (`BLOCKED_CNAME`). Upstream
-  0.0.0.0 answers are logged as `BLOCKED_UPSTREAM`.
+  blocked answer, or cache / upstream (default unfiltered Cloudflare DoH;
+  explicitly allowed/safe/trusted domains bypass filtering upstreams). CNAME and
+  RFC 9460 `HTTPS`/`SVCB` target uncloaking + resolved IP (`A`, `AAAA`, `ipv4hint`,
+  `ipv6hint`) checks run on `ALLOWED` answers (`BLOCKED_CNAME`, `BLOCKED_IP`).
 - Rule order (`Filter.kt`): app allow > app block > trusted app > global allow >
-  global block > built-in WhatsApp domains > list exceptions (`@@`) > lists. User
-  rules cover subdomains. Trusted apps (`ShieldPrefs.trusted`, default
-  `TrustedApps.DEFAULT` = WhatsApp + WhatsApp Business, so lists cannot break calls)
-  get `ALLOWED_TRUSTED` and skip CNAME uncloaking. `TrustedApps.DOMAINS`
-  (whatsapp.net/.com/.biz, wa.me) pass for every request, since the shared DNS cache
-  and uid 1051 can hide that WhatsApp asked.
+  global block > built-in safe services (`SafeDomains`: Amazon storefront,
+  WhatsApp/Meta calling, VoIP, shopping, banking/UPI, auth) > list exceptions
+  (`@@`) > built-in ad-SDK signatures (`AdEngine.AD_SIGNATURES`) > compiled lists
+  > precision ad-only subdomain heuristics (`AdEngine.isHeuristicAdDomain`). User
+  rules cover subdomains and IPv4/IPv6 CIDRs.
 - Foreground `specialUse` service, `START_STICKY`, Always-on VPN supported
   (`SUPPORTS_ALWAYS_ON`), `BootReceiver` restarts it when `enabled`, `onRevoke`
   turns `enabled` off. Notification shows today's counts (`TodayStats`), tick 15 s.
 
 ## Blocklists (`Prefs.kt`, `Blocklist.kt`)
 
-- `ListCatalog`: HaGeZi Pro++, OISD Big, AdGuard DNS filter, HaGeZi DoH bypass on by
-  default; the phone brand's HaGeZi native list on by default (`Build.MANUFACTURER`);
-  StevenBlack, HaGeZi TIF (1.5 M domains), TikTok off. URLs checked 2026-11-11.
+- `ListCatalog`: AdGuard DNS filter, OISD Big, HaGeZi Multi Light, HaGeZi DoH
+  bypass on by default; the phone brand's HaGeZi native list on by default
+  (`Build.MANUFACTURER`); HaGeZi Pro, HaGeZi Pro++, StevenBlack, HaGeZi TIF,
+  TikTok off by default. `ShieldPrefs.migrateIfNeeded` migrates legacy v0 installs
+  off `hagezi_proplus` and filtering `adguard` upstream.
 - `ListManager` (one per process, `ListManager.get`): downloads to `files/lists/`,
   stale after 3 days, failed downloads keep the last copy, compiles into
   `files/compiled.bin`.
@@ -53,8 +62,10 @@ rest goes to a DNS-over-HTTPS upstream. Flutter is only the UI.
 
 - `android/app/src/main/kotlin/com/itsash/netshield/`
   - Pure (JVM unit tested in `android/app/src/test/.../CoreTest.kt`, `make test-native`):
-    `DnsMessage.kt`, `Packets.kt`, `Blocklist.kt`, `Filter.kt` (`Verdict`, `UserRules`,
-    `DnsFilter`, `QueryLog`, `DnsCache`), `Upstream.kt`.
+    `DnsMessage.kt`, `Packets.kt`, `PacketInspector.kt`, `IpFilter.kt`,
+    `AdEngine.kt`, `AppPolicy.kt`, `Blocklist.kt`, `Filter.kt` (`Verdict`,
+    `UserRules`, `DnsFilter`, `QueryLog`, `DnsCache`, `FlowThrottle`),
+    `Upstream.kt`.
   - Android: `ShieldVpnService.kt`, `Prefs.kt` (`ShieldPrefs`, `TodayStats`,
     `ListCatalog`, `ListManager`, `AppNames`), `SystemHooks.kt` (`BootReceiver`,
     `ShieldTileService`), `NetShieldWidget.kt` (home-screen widget: On/Off, blocked and total today, toggle button; reads `ShieldVpnService.running` + `TodayStats`, pushed by the service on start/stop and every 30 s via `updateThrottled`; toggle reuses `ShieldVpnService.start/stop`, opens the app if VPN consent is missing), `MainActivity.kt` (MethodChannel `com.itsash.netshield/shield`).

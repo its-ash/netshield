@@ -184,9 +184,9 @@ class _AppDetailScreenState extends State<AppDetailScreen> {
   Future<void> _addRule(bool allow) async {
     final d = await UiDialog.prompt(
       context,
-      title: allow ? 'Allow a domain in ${widget.label}' : 'Block a domain in ${widget.label}',
-      label: 'Domain',
-      hint: 'ads.example.com',
+      title: allow ? 'Allow a domain or IP in ${widget.label}' : 'Block a domain or IP in ${widget.label}',
+      label: 'Domain or IP/CIDR',
+      hint: 'ads.example.com or 203.0.113.5',
       confirmLabel: allow ? 'Allow' : 'Block',
       keyboardType: TextInputType.url,
     );
@@ -195,7 +195,7 @@ class _AppDetailScreenState extends State<AppDetailScreen> {
       await platform.addRule(d, allow: allow, app: widget.app);
       await _load();
     } on PlatformException catch (e) {
-      if (mounted) context.showToast(e.message ?? 'Not a domain.', status: UiStatus.danger);
+      if (mounted) context.showToast(e.message ?? 'Not a valid domain or IP.', status: UiStatus.danger);
     }
   }
 
@@ -248,7 +248,8 @@ class _AppDetailScreenState extends State<AppDetailScreen> {
                     onChanged: _trusted == null || (_bypass ?? false) ? null : _setTrusted,
                   ),
                   UiSwitchTile(
-                    'Skip NetShield for this app',
+                    'Not blocking (skip NetShield)',
+                    subtitle: 'Bypass VPN completely for this app',
                     icon: Icons.alt_route_rounded,
                     value: _bypass ?? false,
                     onChanged: _bypass == null ? null : _setBypass,
@@ -257,14 +258,14 @@ class _AppDetailScreenState extends State<AppDetailScreen> {
               ),
               _RuleGroup(
                 header: 'Blocked only in this app',
-                domains: _rules.block,
+                domains: [..._rules.block, ..._rules.ipBlock],
                 allow: false,
                 onAdd: () => _addRule(false),
                 onRemove: (d) => _remove(d, false),
               ),
               _RuleGroup(
                 header: 'Allowed only in this app',
-                domains: _rules.allow,
+                domains: [..._rules.allow, ..._rules.ipAllow],
                 allow: true,
                 onAdd: () => _addRule(true),
                 onRemove: (d) => _remove(d, true),
@@ -339,7 +340,7 @@ class _RuleGroup extends StatelessWidget {
             trailing: UiIconButton(Icons.close_rounded, tooltip: 'Remove', size: UiSize.sm, onPressed: () => onRemove(d)),
           ),
         UiListTile(
-          allow ? 'Allow a domain' : 'Block a domain',
+          allow ? 'Allow a domain or IP' : 'Block a domain or IP',
           icon: Icons.add_rounded,
           iconStatus: UiStatus.neutral,
           onTap: onAdd,

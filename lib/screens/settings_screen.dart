@@ -54,10 +54,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _check() async {
     final d = await UiDialog.prompt(
       context,
-      title: 'Check a domain',
-      message: 'See what NetShield does with a domain, without opening it.',
-      label: 'Domain',
-      hint: 'ads.example.com',
+      title: 'Check a domain or IP',
+      message: 'See what NetShield does with a domain, IP address or CIDR without opening it.',
+      label: 'Domain or IP',
+      hint: 'ads.example.com or 203.0.113.5',
       confirmLabel: 'Check',
       keyboardType: TextInputType.url,
     );
@@ -65,14 +65,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final v = await store.platform.check(d);
     if (!mounted) return;
     if (v == null) {
-      context.showToast('That is not a domain.', status: UiStatus.danger);
+      context.showToast('Enter a valid domain or IP address.', status: UiStatus.danger);
       return;
     }
     await UiDialog.alert(
       context,
       title: v.blocked ? 'Blocked' : 'Allowed',
       message: '${d.trim()}: ${v.label}.'
-          '${v == Verdict.allowed ? ' A hidden tracker behind it (CNAME) would still be caught when it is opened.' : ''}',
+          '${v == Verdict.allowed ? ' Hidden trackers (CNAME/HTTPS) and resolved IPs are also checked on live requests.' : ''}',
       status: v.blocked ? UiStatus.danger : UiStatus.success,
     );
   }
@@ -98,6 +98,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
             gap: UiSpace.lg,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              UiListGroup(
+                header: 'Ad-blocking engine',
+                footer: 'Combines safe-app exclusion, mobile and web ad SDK signatures, strict ad heuristics, '
+                    'CNAME/HTTPS uncloaking, and IP/CIDR network request inspection.',
+                children: [
+                  UiSwitchTile(
+                    'Auto-exclude safe apps',
+                    subtitle: 'Keep WhatsApp, Amazon, calls, shopping and banking out of the filter',
+                    icon: Icons.verified_user_rounded,
+                    value: s.autoExcludeSafeApps,
+                    onChanged: (v) => _set('autoExcludeSafeApps', v),
+                  ),
+                  UiSwitchTile(
+                    'Smart ad detection',
+                    subtitle: 'Block mobile game ad SDKs and strict ad-server hostnames',
+                    icon: Icons.auto_fix_high_rounded,
+                    value: s.smartAdDetection,
+                    onChanged: (v) => _set('smartAdDetection', v),
+                  ),
+                  UiSwitchTile(
+                    'IP & network call blocking',
+                    subtitle: 'Inspect resolved DNS IPs and reset direct TCP/UDP calls to blocked IPs',
+                    icon: Icons.lan_rounded,
+                    value: s.ipBlocking,
+                    onChanged: (v) => _set('ipBlocking', v),
+                  ),
+                ],
+              ),
               UiListGroup(
                 header: 'DNS server',
                 footer: 'Requests that are not blocked go here, encrypted (DNS over HTTPS), so your network '
@@ -142,8 +170,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 header: 'Apps and startup',
                 children: [
                   UiListTile(
-                    'Apps that skip NetShield',
-                    subtitle: 'For apps that break while NetShield is on',
+                    'Not blocking list',
+                    subtitle: 'Choose which apps bypass NetShield (all others are filtered)',
                     icon: Icons.alt_route_rounded,
                     chevron: true,
                     onTap: () => _open(BypassScreen(store: store)),
@@ -169,12 +197,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   UiListTile(
                     'My rules',
+                    subtitle: 'Domains and IP/CIDR addresses',
                     icon: Icons.rule_rounded,
                     chevron: true,
                     onTap: () => _open(RulesScreen(store: store)),
                   ),
                   UiListTile(
-                    'Check a domain',
+                    'Check a domain or IP',
                     icon: Icons.travel_explore_rounded,
                     chevron: true,
                     onTap: _check,
